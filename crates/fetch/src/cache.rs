@@ -9,7 +9,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Temporary files older than this are leftovers of interrupted writes.
+const STALE_TMP: Duration = Duration::from_secs(3600);
+/// Makes each write's temporary name unique within the process.
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Default)]
 pub struct CacheStats {
@@ -103,8 +108,18 @@ impl ChunkCache {
                     let m = e.metadata().map_err(io)?;
                     found.push((m.modified().ok(), name, m.len()));
                 } else if name.ends_with(".tmp") {
-                    // An interrupted write: never a valid entry.
-                    let _ = std::fs::remove_file(e.path());
+                    // An interrupted write: never a valid entry. Only stale
+                    // ones, since another cache on this folder (another
+                    // process) may be writing one right now.
+                    let stale = e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > STALE_TMP);
+                    if stale {
+                        let _ = std::fs::remove_file(e.path());
+                    }
                 }
             }
         }
@@ -414,12 +429,19 @@ impl ChunkCache {
         Ok((d, stored.len() as u64))
     }
 
-    /// Write verified bytes: temporary name, fsync, rename.
+    /// Write verified bytes: temporary name (unique per write, so threads
+    /// and processes storing the same object don't share one), fsync,
+    /// rename. Objects are content-addressed: when the rename fails but the
+    /// object is there, another writer stored the same bytes first.
     fn store(&self, sha256: &str, d: &[u8]) -> Result<(), RemoteError> {
         let io = |e: std::io::Error| RemoteError::Io(e.to_string());
         let p = self.path(sha256);
         std::fs::create_dir_all(p.parent().unwrap()).map_err(io)?;
-        let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
+        let tmp = p.with_extension(format!(
+            "{}-{}.tmp",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
         {
             let mut f = std::fs::File::create(&tmp).map_err(io)?;
             f.write_all(d).map_err(io)?;
@@ -427,7 +449,12 @@ impl ChunkCache {
                 f.sync_all().map_err(io)?;
             }
         }
-        std::fs::rename(&tmp, &p).map_err(io)?;
+        if let Err(e) = std::fs::rename(&tmp, &p) {
+            let _ = std::fs::remove_file(&tmp);
+            if !p.exists() {
+                return Err(io(e));
+            }
+        }
         // Only verified objects are stored, so the name is an object's.
         let Some(k) = id(sha256) else { return Ok(()) };
         let mut st = self.st.lock().unwrap();
@@ -496,6 +523,39 @@ mod tests {
         fn fetch_path(&self, p: &str) -> Result<Vec<u8>, RemoteError> {
             Err(RemoteError::Io(p.into()))
         }
+    }
+
+    #[test]
+    fn concurrent_stores_of_one_object_all_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = b"the same object, fetched by everyone at once".to_vec();
+        let name = strata_object::name(&raw);
+        let stored = strata_object::encode(&raw, strata_object::Codec::Zstd(3));
+        for _ in 0..20 {
+            let caches: Vec<_> = (0..8).map(|_| ChunkCache::open(dir.path(), 1 << 20, 1 << 20).unwrap()).collect();
+            let _ = std::fs::remove_file(caches[0].path(&name));
+            let barrier = std::sync::Barrier::new(caches.len());
+            std::thread::scope(|sc| {
+                for c in &caches {
+                    let (barrier, stored, name) = (&barrier, &stored, &name);
+                    sc.spawn(move || {
+                        barrier.wait();
+                        c.store(name, stored).unwrap();
+                    });
+                }
+            });
+            assert!(caches[0].path(&name).exists());
+        }
+        let leftovers = walk_tmp(dir.path());
+        assert_eq!(leftovers, 0, "no temporary files left behind");
+    }
+
+    fn walk_tmp(d: &Path) -> usize {
+        std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| if p.is_dir() { walk_tmp(&p) } else { p.to_string_lossy().ends_with(".tmp") as usize })
+            .sum()
     }
 
     #[test]
