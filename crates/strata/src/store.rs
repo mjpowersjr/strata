@@ -7,7 +7,8 @@
 //! edit would; only nodes not already published are new.
 
 use crate::keys;
-use crate::prolly::{build, hash_hex, Writer};
+use crate::extsort::ExternalSort;
+use crate::prolly::{build_iter, hash_hex, Writer};
 use anyhow::{Context, Result};
 pub use strata_core::version::{MapRef, StoreRef};
 use rusqlite::{types::ValueRef, Connection};
@@ -139,7 +140,9 @@ pub fn build_store(
             .collect();
         let mut st = c.prepare(&format!("SELECT {sel} FROM {}", quote(table)))?;
         let mut rows = st.query([])?;
-        let mut entries: Vec<(Vec<u8>, Vec<u8>)> = vec![];
+        // Sorted in bounded memory (spilling to disk), then streamed into
+        // the tree: a table of any size fits the publisher's memory.
+        let mut entries = ExternalSort::new();
         while let Some(r) = rows.next()? {
             let key = keys::tuple(
                 &pk_idx
@@ -150,13 +153,11 @@ pub fn build_store(
             let vals: Vec<serde_json::Value> = (0..all.len())
                 .map(|i| r.get_ref(i).map(json))
                 .collect::<Result<_, _>>()?;
-            entries.push((key, serde_json::to_vec(&vals)?));
+            entries.push(key, serde_json::to_vec(&vals)?)?;
         }
-        entries.sort();
-        entries.dedup_by(|a, b| a.0 == b.0);
-        let n = entries.len() as u64;
         w.begin_tree();
-        let root = build(entries, node_target, w).with_context(|| table.to_string())?;
+        let root = build_iter(entries.finish()?, node_target, w).with_context(|| table.to_string())?;
+        let n = root.count;
         maps.insert(
             table.to_string(),
             MapRef {
@@ -194,7 +195,7 @@ pub fn build_store(
                 .join(", ");
             let mut st = c.prepare(&format!("SELECT {sel} FROM {}", quote(table)))?;
             let mut rows = st.query([])?;
-            let mut entries: Vec<(Vec<u8>, Vec<u8>)> = vec![];
+            let mut entries = ExternalSort::new();
             while let Some(r) = rows.next()? {
                 let mut k = vec![];
                 for (i, (_, desc)) in parsed.iter().enumerate() {
@@ -203,13 +204,11 @@ pub fn build_store(
                 for j in 0..pk.len() {
                     keys::push(&mut k, r.get_ref(parsed.len() + j)?, false);
                 }
-                entries.push((k, vec![]));
+                entries.push(k, vec![])?;
             }
-            entries.sort();
-            entries.dedup_by(|a, b| a.0 == b.0);
-            let n = entries.len() as u64;
             w.begin_tree();
-            let root = build(entries, node_target, w).with_context(|| name.clone())?;
+            let root = build_iter(entries.finish()?, node_target, w).with_context(|| name.clone())?;
+            let n = root.count;
             let mut key: Vec<String> = cols.clone();
             key.extend(pk.iter().cloned());
             maps.insert(

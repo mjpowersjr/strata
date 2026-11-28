@@ -189,8 +189,8 @@ impl Writer {
         if self.written.insert(h) {
             let b = strata_object::encode(&raw, NODE_CODEC);
             anyhow::ensure!(
-                self.written.len() < 2_000_000,
-                "tree writer passed 2M nodes: aborting"
+                self.written.len() < 10_000_000,
+                "tree writer passed 10M nodes: aborting"
             );
             self.sizes.insert(h, b.len() as u32);
             match &mut self.sink {
@@ -378,6 +378,26 @@ fn finish_from(
         n_items = out.len();
         out = chunk_level(out, level, target, w)?;
     }
+}
+
+/// Build a tree from a stream of sorted, unique entries. Only the cut
+/// leaves' (first key, hash) pairs are held, so memory doesn't grow with the
+/// entries. Same tree as [`build`] over the same entries.
+pub fn build_iter<I: IntoIterator<Item = Result<Entry>>>(entries: I, target: usize, w: &mut Writer) -> Result<Root> {
+    let mut c = Chunker::new(0, target);
+    let mut last: Option<Vec<u8>> = None;
+    let mut n = 0usize;
+    for e in entries {
+        let (k, v) = e?;
+        if last.as_ref().is_some_and(|l| l.as_slice() >= k.as_slice()) {
+            bail!("entries not sorted and unique");
+        }
+        last = Some(k.clone());
+        n += 1;
+        c.push(k, v, w)?;
+    }
+    c.flush(w)?;
+    finish_from(c.out, n, 0, n as u64, target, w, vec![])
 }
 
 /// Build a tree from sorted, unique entries.
@@ -1170,6 +1190,20 @@ pub fn parse_hash(s: &str) -> Result<Hash> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_iter_makes_the_same_tree_as_build() {
+        for n in [0u32, 1, 7, 5_000, 40_000] {
+            let (mut a, mut b) = (Writer::memory(), Writer::memory());
+            let ra = build(entries(n, None), 2048, &mut a).unwrap();
+            let rb = build_iter(entries(n, None).into_iter().map(Ok), 2048, &mut b).unwrap();
+            assert_eq!((ra.hash, ra.depth, ra.count, ra.levels), (rb.hash, rb.depth, rb.count, rb.levels), "n={n}");
+            assert_eq!(a.take_nodes(), b.take_nodes());
+        }
+        let mut w = Writer::memory();
+        let unsorted = vec![(b"b".to_vec(), vec![]), (b"a".to_vec(), vec![])];
+        assert!(build_iter(unsorted.into_iter().map(Ok), 2048, &mut w).is_err());
+    }
 
     fn entries(n: u32, skip: Option<u32>) -> Vec<(Vec<u8>, Vec<u8>)> {
         (0..n)

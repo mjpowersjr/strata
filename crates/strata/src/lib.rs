@@ -11,6 +11,8 @@ pub use strata_core::prolly;
 pub mod reader;
 pub mod version;
 #[cfg(feature = "sqlite")]
+pub mod extsort;
+#[cfg(feature = "sqlite")]
 pub mod keys;
 #[cfg(feature = "sqlite")]
 pub mod publish;
