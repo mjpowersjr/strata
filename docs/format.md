@@ -215,6 +215,11 @@ pages 1 or 2 round trips.
 - **Search documents:** a SQL query with one row per document, a mapping of columns to text,
   filter and stored fields, boosts, and the document order.
 - **Attribution and licence notes**, copied into the version object.
+- **Views:** a store table defined by a query over the catalog, materialized at publish time.
+  Their SQL may call `strata_shuffle(x)`: the first 8 bytes of sha256 of `x` as 16 lower-case
+  hex digits (NULL for NULL). A view keyed by it is a stable pseudo-random order: a reader
+  seeks to a random key and reads on, wrapping at the end, for a random page or an endless
+  shuffle without repeats.
 
 Nothing else is collection-specific: the publisher, the reader and the sync are shared code.
 

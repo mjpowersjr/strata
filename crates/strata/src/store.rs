@@ -89,6 +89,32 @@ fn json(v: ValueRef<'_>) -> serde_json::Value {
     keys::row_json(keys::conv(v))
 }
 
+/// SQL functions a view may use (docs/format.md section 6):
+/// `strata_shuffle(x)`, the first 8 bytes of sha256 of `x` (as text) in 16
+/// lower-case hex digits, NULL for NULL. Keying a view by it gives a stable
+/// pseudo-random order: a reader seeks to a random 16-digit key and reads
+/// on, wrapping at the end.
+pub fn register_functions(c: &Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    use sha2::{Digest, Sha256};
+    c.create_scalar_function(
+        "strata_shuffle",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let text = match ctx.get_raw(0) {
+                ValueRef::Null => return Ok(None),
+                ValueRef::Text(t) | ValueRef::Blob(t) => t.to_vec(),
+                ValueRef::Integer(i) => i.to_string().into_bytes(),
+                ValueRef::Real(f) => f.to_string().into_bytes(),
+            };
+            let d = Sha256::digest(&text);
+            Ok(Some(d[..8].iter().map(|b| format!("{b:02x}")).collect::<String>()))
+        },
+    )?;
+    Ok(())
+}
+
 /// Build (or rebuild) the maps of `tables` and their indexes, writing new
 /// nodes through `w`.
 pub fn build_store(
@@ -101,6 +127,7 @@ pub fn build_store(
 ) -> Result<StoreRef> {
     // Views become temporary tables (allowed on a read-only connection),
     // with their orderings as temporary indexes.
+    register_functions(c)?;
     for v in views {
         c.execute_batch(&format!(
             "DROP TABLE IF EXISTS temp.{n}; CREATE TEMP TABLE {n} AS {sql};",
@@ -227,4 +254,36 @@ pub fn build_store(
         }
     }
     Ok(StoreRef { node_target, maps })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strata_shuffle_is_sha256_prefix_and_orders_views() {
+        let c = Connection::open_in_memory().unwrap();
+        register_functions(&c).unwrap();
+        let (abc, null): (String, Option<String>) = c
+            .query_row("SELECT strata_shuffle('abc'), strata_shuffle(NULL)", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        // sha256("abc") = ba7816bf8f01cfea 414140de…
+        assert_eq!((abc.as_str(), null), ("ba7816bf8f01cfea", None));
+        // A view keyed by it: every row once, in hash order.
+        c.execute_batch(
+            "CREATE TABLE t(id TEXT PRIMARY KEY);
+             INSERT INTO t VALUES ('a'), ('b'), ('c'), ('d');
+             CREATE TEMP TABLE s AS SELECT strata_shuffle(id) AS k, id FROM t;",
+        )
+        .unwrap();
+        let ks: Vec<String> = c
+            .prepare("SELECT k FROM s ORDER BY k")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(ks.len(), 4);
+        assert!(ks.iter().all(|k| k.len() == 16));
+    }
 }
