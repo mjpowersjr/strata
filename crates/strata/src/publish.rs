@@ -66,16 +66,34 @@ struct Objects {
     dir: PathBuf,
     written: u64,
     bytes: u64,
+    limit: Limit,
+}
+
+/// The runaway guard: one publish never legitimately writes more than this.
+/// 1M objects or 5 GB by default; a very large index's first publish can
+/// need more (`STRATA_PUBLISH_MAX_OBJECTS`, `STRATA_PUBLISH_MAX_BYTES`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Limit {
+    objects: u64,
+    bytes: u64,
+}
+
+impl Limit {
+    fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
+        let num = |k: &str, d: u64| get(k).and_then(|v| v.trim().parse().ok()).filter(|&n: &u64| n > 0).unwrap_or(d);
+        Limit { objects: num("STRATA_PUBLISH_MAX_OBJECTS", 1_000_000), bytes: num("STRATA_PUBLISH_MAX_BYTES", 5 << 30) }
+    }
 }
 
 impl Objects {
     fn put(&mut self, sha: &str, data: &[u8]) -> Result<()> {
         let p = self.dir.join(sha);
         if !p.exists() {
-            // Runaway guard: one publish never legitimately writes this much.
             anyhow::ensure!(
-                self.written < 1_000_000 && self.bytes < 5 << 30,
-                "publish wrote over 1M objects or 5 GB: aborting"
+                self.written < self.limit.objects && self.bytes < self.limit.bytes,
+                "publish wrote over {} objects or {} bytes: aborting (STRATA_PUBLISH_MAX_OBJECTS, STRATA_PUBLISH_MAX_BYTES)",
+                self.limit.objects,
+                self.limit.bytes
             );
             let tmp = p.with_extension("tmp");
             std::fs::write(&tmp, data)?;
@@ -173,6 +191,7 @@ pub fn publish_with(
         dir: odir.clone(),
         written: 0,
         bytes: 0,
+        limit: Limit::from_env(|k| std::env::var(k).ok()),
     };
     // Search and store tree nodes go through one prolly writer (which writes
     // `{dir}/{sha}`); count what's new by listing.
@@ -254,4 +273,28 @@ pub fn publish_with(
 
 fn now_utc() -> String {
     jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::{Limit, Objects};
+
+    #[test]
+    fn the_runaway_guard_defaults_and_can_be_raised() {
+        let d = Limit::from_env(|_| None);
+        assert_eq!((d.objects, d.bytes), (1_000_000, 5 << 30));
+        let r = Limit::from_env(|k| match k {
+            "STRATA_PUBLISH_MAX_OBJECTS" => Some("3000000".into()),
+            _ => Some("nonsense".into()),
+        });
+        assert_eq!((r.objects, r.bytes), (3_000_000, 5 << 30));
+        let dir = std::env::temp_dir().join(format!("strata-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut o = Objects { dir: dir.clone(), written: 0, bytes: 0, limit: Limit { objects: 2, bytes: 1 << 20 } };
+        o.put("a", b"1").unwrap();
+        o.put("b", b"2").unwrap();
+        o.put("a", b"1").unwrap(); // already there: not counted
+        assert!(o.put("c", b"3").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
